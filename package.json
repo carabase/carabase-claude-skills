@@ -1,0 +1,19 @@
+{
+  "name": "carabase-claude-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Desktop MCP server for Carabase — 15 tools for daily notes, tasks, knowledge graph, and more",
+  "type": "module",
+  "scripts": {
+    "build": "npx tsup src/claude-mcp.ts --format cjs --clean --outDir dist"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.2"
+  }
+}
