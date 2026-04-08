@@ -1,8 +1,8 @@
 {
   "name": "carabase-claude-skills",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Claude Desktop MCP server for Carabase — 15 tools for daily notes, tasks, knowledge graph, and more",
+  "description": "Claude Desktop MCP server for Carabase — 6 canonical retrieval tools + 15 host-domain tools for daily notes, tasks, knowledge graph, and more",
   "type": "module",
   "scripts": {
     "build": "npx tsup src/claude-mcp.ts --format cjs --clean --outDir dist"

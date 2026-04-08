@@ -1,6 +1,14 @@
 # carabase-claude-skills
 
-An [MCP](https://modelcontextprotocol.io/) server that connects [Claude Desktop](https://claude.ai/download) to your self-hosted [Carabase](https://github.com/carabase/carabase-host) instance. 15 tools for managing daily notes, tasks, knowledge graph, folios, artifacts, and memories — all from Claude's chat interface.
+An [MCP](https://modelcontextprotocol.io/) server that connects [Claude Desktop](https://claude.ai/download) to your self-hosted [Carabase](https://github.com/carabase/carabase-host) instance. **6 canonical retrieval tools + 15 host-domain tools** for managing daily notes, tasks, knowledge graph, folios, artifacts, and memories — all from Claude's chat interface.
+
+## What's new in v0.2.0
+
+- **Canonical `carabase_*` retrieval surface.** The six retrieval tools (`carabase_search_semantic`, `carabase_search_graph`, `carabase_query_metadata`, `carabase_find_entity_candidates`, `carabase_route_and_execute`, `carabase_verify_hypothesis`) are now thin pass-throughs to the host's [`@carabase/mcp-server`](https://github.com/carabase/carabase-host/blob/main/CLAUDE.md) package. Scoring, hint repair, compaction and FLARE verification all live on the host — see [carabase-host CLAUDE.md](https://github.com/carabase/carabase-host/blob/main/CLAUDE.md) for the full surface.
+- **Doctor-RAG hint trailers.** Empty-state and error responses from the canonical tools include `[hint: …]` and `[trace: …]` trailers. These survive round-trip — **do not filter them from agent output**; they exist so the agent can self-correct without replanning.
+- **Lazy artifact resources.** Tool results now return `carabase://artifact/<id>` resource URIs instead of inlining bodies. Claude reads them on demand via `resources/read` (registered as the `carabase-artifact` resource template).
+- **`carabase_verify_hypothesis` (Phase 15).** FLARE-style claim check with verdicts of `corroborated` / `contradicted` / `mixed` / `inconclusive` plus the supporting/contradicting evidence chunks.
+- **Deprecated aliases.** `search_semantic` and `query_graph` still work but are marked DEPRECATED and forward to the canonical tools. They will be removed in v0.3.0.
 
 ## Prerequisites
 
@@ -52,14 +60,27 @@ Replace `/ABSOLUTE/PATH/TO/` with the actual path to where you cloned this repo.
 
 ### 4. Restart Claude Desktop
 
-Quit and reopen Claude Desktop. Click the **plug icon** in the chat input — you should see "carabase" listed with 15 tools available.
+Quit and reopen Claude Desktop. Click the **plug icon** in the chat input — you should see "carabase" listed with all tools available.
 
 ## Available Tools
 
+### Canonical retrieval (forwarded to the host's `@carabase/mcp-server`)
+
+| Tool | Description |
+|---|---|
+| `carabase_search_semantic` | Vector similarity search; returns `carabase://artifact/<id>` URIs |
+| `carabase_search_graph` | Entity lookup with optional `depth` (1–3) |
+| `carabase_query_metadata` | Filtered search by tags / dates / source / entity |
+| `carabase_find_entity_candidates` | Multi-strategy entity name resolver |
+| `carabase_route_and_execute` | Phase I router — auto-picks strategies for a NL query |
+| `carabase_verify_hypothesis` | FLARE-style claim verification with verdict + evidence |
+
+Legacy `search_semantic` and `query_graph` are kept as **DEPRECATED** aliases and will be removed in v0.3.0.
+
+### Host-domain tools
+
 | Tool | Category | Description |
 |---|---|---|
-| `search_semantic` | Search | Vector similarity search across all content |
-| `query_graph` | Knowledge Graph | Look up entity relationships |
 | `list_entities` | Knowledge Graph | Browse entities by type |
 | `list_folios` | Folios | Browse project collections |
 | `read_folio_map` | Folios | Get folio context and timeline |

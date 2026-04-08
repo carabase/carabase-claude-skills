@@ -8,7 +8,7 @@
  * as a subprocess and communicates over stdin/stdout.
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
@@ -94,12 +94,76 @@ function errorResult(msg: string): { content: Array<{ type: "text"; text: string
   };
 }
 
+// ── Host MCP-over-HTTP pass-through ────────────────────────────────────
+//
+// The canonical Carabase MCP tool surface lives in @carabase/mcp-server on
+// the host (Phase 11). Rather than re-implementing the 6 retrieval tools
+// here, we JSON-RPC them through to POST /mcp/messages and return the
+// host's response verbatim — including any [hint: …] / [trace: …] trailers
+// appended by the Doctor-RAG hint repair layer (Phase 14).
+
+let mcpSessionId: string | null = null;
+let mcpRequestId = 0;
+
+type McpToolResponse = {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: boolean;
+};
+
+async function callHostMcpTool(
+  name: string,
+  args: Record<string, unknown>,
+): Promise<McpToolResponse> {
+  const id = ++mcpRequestId;
+  const url = `${BASE_URL}/mcp/messages${
+    mcpSessionId ? `?sessionId=${encodeURIComponent(mcpSessionId)}` : ""
+  }`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`POST /mcp/messages failed (${res.status}): ${text}`);
+  }
+  const sid = res.headers.get("mcp-session-id");
+  if (sid) mcpSessionId = sid;
+  const body = (await res.json()) as {
+    result?: McpToolResponse;
+    error?: { message: string };
+  };
+  if (body.error) throw new Error(body.error.message);
+  if (!body.result) throw new Error("Empty result from host MCP");
+  return body.result;
+}
+
+function passthrough(name: string) {
+  return async (args: Record<string, unknown>): Promise<McpToolResponse> => {
+    try {
+      // Strip undefined keys so the host sees a clean payload.
+      const clean: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(args)) {
+        if (v !== undefined) clean[k] = v;
+      }
+      return await callHostMcpTool(name, clean);
+    } catch (e) {
+      return errorResult(`${name} failed: ${(e as Error).message}`);
+    }
+  };
+}
+
 // ── MCP Server ─────────────────────────────────────────────────────────
 
 const server = new McpServer(
   {
     name: "carabase",
-    version: "0.1.0",
+    version: "0.2.0",
   },
   {
     capabilities: { tools: {} },
@@ -110,62 +174,120 @@ const server = new McpServer(
   },
 );
 
-// ── Tool: search_semantic ──────────────────────────────────────────────
+// ── Canonical retrieval tools (Phase 11–15) ────────────────────────────
+//
+// These six tools are thin pass-throughs to the host's @carabase/mcp-server
+// package. The host owns scoring, hint repair, format-aware compaction, and
+// FLARE hypothesis verification — we just forward args and return the
+// response verbatim so trailers like [hint: …] / [trace: …] reach the agent.
 
 server.tool(
-  "search_semantic",
-  "Semantic vector search across all Carabase content — daily notes, folio " +
-    "commits, and uploaded artifacts. Returns the most relevant chunks ranked " +
-    "by similarity.",
+  "carabase_search_semantic",
+  "Semantic vector search across all Carabase content. Returns ranked hits " +
+    "with `carabase://artifact/<id>` resource URIs — fetch full bodies lazily " +
+    "via resources/read instead of expecting them inlined.",
   {
     query: z.string().describe("Natural language search query"),
     limit: z
       .number()
       .optional()
-      .default(5)
       .describe("Max results to return (default 5, max 20)"),
   },
-  async ({ query, limit }) => {
-    try {
-      const data = await apiPost("/api/v1/harvest/search", { query, limit });
-      return textResult(data);
-    } catch (e) {
-      return errorResult(`search_semantic failed: ${(e as Error).message}`);
-    }
-  },
+  passthrough("carabase_search_semantic"),
 );
 
-// ── Tool: query_graph ──────────────────────────────────────────────────
-
 server.tool(
-  "query_graph",
+  "carabase_search_graph",
   "Look up an entity in the knowledge graph and return its relationships. " +
-    "Understands people, projects, concepts, organizations, tools, and topics.",
+    "When the entity is unknown, the response includes candidate names from " +
+    "the Doctor-RAG hint trailer — surface them verbatim.",
   {
     entity: z
       .string()
       .describe("Entity name to search for (e.g. 'Sarah Chen', 'Project Atlas')"),
+    depth: z
+      .number()
+      .optional()
+      .describe("Graph traversal depth, 1–3 (default 1)"),
   },
-  async ({ entity }) => {
-    try {
-      // Search for matching entities
-      const entities = (await apiGet(
-        `/api/v1/entities?search=${encodeURIComponent(entity)}&limit=5`,
-      )) as { entities?: Array<{ id: string; name: string; type: string }> } | Array<{ id: string; name: string; type: string }>;
+  passthrough("carabase_search_graph"),
+);
 
-      const list = Array.isArray(entities) ? entities : entities.entities ?? [];
-      if (list.length === 0) {
-        return textResult(`No entity found matching "${entity}". Try broader search terms.`);
-      }
-
-      // Get the best match and its connections
-      const target = list[0];
-      const detail = await apiGet(`/api/v1/entities/${target.id}`);
-      return textResult(detail);
-    } catch (e) {
-      return errorResult(`query_graph failed: ${(e as Error).message}`);
-    }
+server.tool(
+  "carabase_query_metadata",
+  "Filtered metadata search across content. Combine tags, date ranges, " +
+    "source, and entity_name to scope results without semantic similarity.",
+  {
+    tags: z.array(z.string()).optional().describe("Tag filter (AND-combined)"),
+    date_after: z.string().optional().describe("ISO date — inclusive lower bound"),
+    date_before: z.string().optional().describe("ISO date — inclusive upper bound"),
+    source: z.string().optional().describe("Source filter (e.g. 'daily-note', 'folio')"),
+    entity_name: z.string().optional().describe("Restrict to content mentioning this entity"),
+    limit: z.number().optional().describe("Max results (default 10)"),
   },
+  passthrough("carabase_query_metadata"),
+);
+
+server.tool(
+  "carabase_find_entity_candidates",
+  "Multi-strategy entity name resolver (exact / alias / substring). Use as " +
+    "the first step when the user supplies an ambiguous or partial name " +
+    "before calling carabase_search_graph.",
+  {
+    name: z.string().describe("Partial or ambiguous entity name"),
+    limit: z.number().optional().describe("Max candidates (default 10)"),
+  },
+  passthrough("carabase_find_entity_candidates"),
+);
+
+server.tool(
+  "carabase_route_and_execute",
+  "Phase I router — classifies the user query and fans out to the right " +
+    "retrieval strategies automatically. Use as the lazy escape hatch when " +
+    "you don't want to compose tools yourself.",
+  {
+    query: z.string().describe("Natural language query from the user"),
+    concept_root_ids: z
+      .array(z.string())
+      .optional()
+      .describe("Optional concept-root IDs to scope traversal"),
+  },
+  passthrough("carabase_route_and_execute"),
+);
+
+server.tool(
+  "carabase_verify_hypothesis",
+  "FLARE-style claim verification. Returns a verdict " +
+    "('corroborated' | 'contradicted' | 'mixed' | 'inconclusive') along with " +
+    "the evidence chunks that supported or contradicted the claim. Call " +
+    "before answering when you need to confirm a fact.",
+  {
+    claim: z.string().describe("The claim to verify, stated as a complete sentence"),
+    limit: z.number().optional().describe("Max evidence chunks to consider (default 10)"),
+  },
+  passthrough("carabase_verify_hypothesis"),
+);
+
+// ── Deprecated aliases ─────────────────────────────────────────────────
+// Kept for one minor cycle (drop in v0.3.0).
+
+server.tool(
+  "search_semantic",
+  "DEPRECATED — use carabase_search_semantic. Forwards to the canonical tool.",
+  {
+    query: z.string().describe("Natural language search query"),
+    limit: z.number().optional().describe("Max results (default 5)"),
+  },
+  passthrough("carabase_search_semantic"),
+);
+
+server.tool(
+  "query_graph",
+  "DEPRECATED — use carabase_search_graph. Forwards to the canonical tool.",
+  {
+    entity: z.string().describe("Entity name to search for"),
+  },
+  passthrough("carabase_search_graph"),
 );
 
 // ── Tool: commit_to_folio ──────────────────────────────────────────────
@@ -281,7 +403,7 @@ server.tool(
   async ({ date }) => {
     try {
       const d = date || new Date().toISOString().slice(0, 10);
-      const data = await apiGet(`/api/v1/daily-notes/${d}/text`);
+      const data = await apiGet(`/api/v1/daily-notes/${d}`);
       return textResult(data);
     } catch (e) {
       return errorResult(`read_daily_note failed: ${(e as Error).message}`);
@@ -550,6 +672,34 @@ server.tool(
     } catch (e) {
       return errorResult(`update_folio_section failed: ${(e as Error).message}`);
     }
+  },
+);
+
+// ── Lazy artifact resource (Phase 11) ──────────────────────────────────
+//
+// Canonical retrieval tools return `carabase://artifact/<id>` URIs instead
+// of inlined bodies. Claude Desktop can resources/read these to fetch the
+// content on demand — bodies may be auto-compacted by mime type when the
+// host has Phase 13 compaction enabled.
+
+server.resource(
+  "carabase-artifact",
+  new ResourceTemplate("carabase://artifact/{id}", { list: undefined }),
+  { description: "Lazy fetch of an artifact body by ID" },
+  async (uri, { id }) => {
+    const data = (await apiGet(`/api/v1/artifacts/${id}`)) as {
+      content?: string;
+      mime_type?: string;
+    };
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: data.mime_type ?? "text/plain",
+          text: data.content ?? "",
+        },
+      ],
+    };
   },
 );
 
